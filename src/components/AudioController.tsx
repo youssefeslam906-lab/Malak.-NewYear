@@ -6,97 +6,43 @@ interface AudioControllerProps {
   autoPlayRequested: boolean;
 }
 
-const CHORD_SEQUENCE = [
-  [261.63, 329.63, 392.0, 493.88], // Cmaj7
-  [220.0, 261.63, 329.63, 392.0],  // Am7
-  [174.61, 220.0, 261.63, 329.63], // Fmaj7
-  [196.0, 246.94, 293.66, 392.0],  // G
-];
+const DEFAULT_SONG_URL = '/audio/malak-song.mp3';
 
 export function AudioController({ audioUrl, autoPlayRequested }: AudioControllerProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const ctxRef = useRef<AudioContext | null>(null);
-  const timerRef = useRef<number | null>(null);
-  const stepRef = useRef(0);
   const cleanUrl = (audioUrl || '').trim();
-
-  const stopSynth = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const playGentleChord = useCallback((ctx: AudioContext) => {
-    const chord = CHORD_SEQUENCE[stepRef.current % CHORD_SEQUENCE.length];
-    stepRef.current += 1;
-    const now = ctx.currentTime;
-
-    chord.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = idx === 0 ? 'sine' : 'triangle';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.22);
-
-      gain.gain.setValueAtTime(0.0001, now + idx * 0.22);
-      gain.gain.linearRampToValueAtTime(idx === 0 ? 0.032 : 0.018, now + idx * 0.22 + 0.35);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.22 + 3.2);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.22);
-      osc.stop(now + idx * 0.22 + 3.4);
-    });
-  }, []);
-
-  const startSynth = useCallback(async () => {
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!ctxRef.current) {
-        ctxRef.current = new AudioCtx();
-      }
-      if (ctxRef.current.state === 'suspended') {
-        await ctxRef.current.resume();
-      }
-      stopSynth();
-      playGentleChord(ctxRef.current);
-      timerRef.current = window.setInterval(() => {
-        if (ctxRef.current && ctxRef.current.state === 'running') {
-          playGentleChord(ctxRef.current);
-        }
-      }, 3600);
-      setIsPlaying(true);
-    } catch {
-      setIsPlaying(false);
-    }
-  }, [playGentleChord, stopSynth]);
+  const activeSrc = cleanUrl || DEFAULT_SONG_URL;
 
   const startAudio = useCallback(async () => {
-    if (cleanUrl && audioElRef.current) {
-      stopSynth();
-      try {
-        await audioElRef.current.play();
-        setIsPlaying(true);
-        return;
-      } catch {
-        // Gracefully fall back to gentle ambient chords if custom URL fails to play
-        await startSynth();
-        return;
+    const el = audioElRef.current;
+    if (!el) return;
+    try {
+      el.volume = 0.85;
+      await el.play();
+      setIsPlaying(true);
+    } catch {
+      // If a custom external URL fails to play, fall back to the bundled Malak song
+      if (cleanUrl && el.src !== new URL(DEFAULT_SONG_URL, window.location.origin).href) {
+        try {
+          el.src = DEFAULT_SONG_URL;
+          await el.play();
+          setIsPlaying(true);
+          return;
+        } catch {
+          // Autoplay blocked by browser until user taps the pill
+        }
       }
+      setIsPlaying(false);
     }
-    await startSynth();
-  }, [cleanUrl, startSynth, stopSynth]);
+  }, [cleanUrl]);
 
   const stopAudio = useCallback(() => {
     if (audioElRef.current) {
       audioElRef.current.pause();
     }
-    stopSynth();
     setIsPlaying(false);
-  }, [stopSynth]);
+  }, []);
 
   const toggle = () => {
     if (isPlaying) {
@@ -113,34 +59,35 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoPlayRequested]);
 
-  // Switch cleanly when owner changes the custom audio URL while playing
+  // Switch cleanly when owner changes the audio URL in the Admin Control Panel
   useEffect(() => {
-    if (!isPlaying) return;
-    if (cleanUrl) {
-      stopSynth();
-      void audioElRef.current?.play().catch(() => {
-        void startSynth();
-      });
-    } else {
-      void startSynth();
+    const el = audioElRef.current;
+    if (!el) return;
+    el.pause();
+    el.load();
+    if (isPlaying) {
+      void startAudio();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cleanUrl]);
+  }, [activeSrc]);
 
   useEffect(() => {
     return () => {
-      stopSynth();
-      if (ctxRef.current) {
-        void ctxRef.current.close();
-      }
+      audioElRef.current?.pause();
     };
-  }, [stopSynth]);
+  }, []);
 
   return (
     <>
-      {cleanUrl && (
-        <audio ref={audioElRef} src={cleanUrl} loop preload="none" />
-      )}
+      <audio
+        ref={audioElRef}
+        src={activeSrc}
+        loop
+        preload="auto"
+        playsInline
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+      />
       <button
         type="button"
         onClick={toggle}

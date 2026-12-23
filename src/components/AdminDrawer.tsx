@@ -719,7 +719,7 @@ export function AdminDrawer({
 
               <div>
                 <label className="mb-1 block text-xs text-[#cbb2ba]">
-                  رابط أغنية MP3 اختياري (اتركيه فاضي للموسيقى الهادئة المدمجة)
+                  رابط أغنية MP3 اختياري (اتركيه فاضي لتشغيل الأغنية الأساسية المضافة)
                 </label>
                 <input
                   type="url"
