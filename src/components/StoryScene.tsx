@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -58,6 +58,15 @@ export function StoryScene({
   const [msgNotice, setMsgNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const answeredYes = settings.questionAnswer === 'yes';
+
+  useEffect(() => {
+    if (!selectedMemory) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedMemory(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedMemory]);
 
   const scrollGallery = (direction: 'prev' | 'next') => {
     const el = scrollerRef.current;
@@ -238,8 +247,9 @@ export function StoryScene({
           ) : (
             <div
               ref={scrollerRef}
-              className="no-scrollbar flex snap-x snap-mandatory gap-5 overflow-x-auto px-6 pt-6 pb-8 sm:justify-start lg:justify-center lg:gap-7"
+              className="no-scrollbar overflow-x-auto scroll-smooth"
             >
+              <div className="mx-auto flex w-max items-stretch gap-5 px-6 pt-7 pb-9 lg:gap-7">
               {memories.map((memory, idx) => {
                 const tilt = POLAROID_TILTS[idx % POLAROID_TILTS.length];
                 const isBroken = brokenImages[memory.id];
@@ -291,6 +301,7 @@ export function StoryScene({
                   </button>
                 );
               })}
+              </div>
             </div>
           )}
 

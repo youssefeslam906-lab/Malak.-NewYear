@@ -10,8 +10,9 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const isProduction = process.env.NODE_ENV === 'production';
-const ROOT_DIR = isProduction ? path.resolve(__dirname, '..') : __dirname;
+const isBundledServer = path.basename(__dirname) === 'dist-server';
+const isProduction = process.env.NODE_ENV === 'production' || isBundledServer;
+const ROOT_DIR = isBundledServer ? path.resolve(__dirname, '..') : __dirname;
 
 const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
@@ -365,7 +366,7 @@ async function startServer() {
     next();
   });
 
-  app.use('/api/memories/upload', express.json({ limit: '8mb' }));
+  app.use('/api/memories/upload', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Serve safely uploaded memory photos (random UUID filenames, strict confinement)
@@ -669,8 +670,8 @@ async function startServer() {
     }
 
     const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length === 0 || buffer.length > 5 * 1024 * 1024) {
-      res.status(400).json({ error: 'حجم الصورة يجب أن يكون أقل من 5 ميجا' });
+    if (buffer.length === 0 || buffer.length > 8 * 1024 * 1024) {
+      res.status(400).json({ error: 'حجم الصورة يجب أن يكون أقل من 8 ميجا' });
       return;
     }
     if (!spec.magic(buffer)) {
@@ -732,6 +733,25 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // JSON 404 for unknown API routes (prevents Vite returning HTML for API errors)
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'المسار غير موجود' });
+  });
+
+  // Clean JSON error handler for payload limits or malformed JSON
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const statusErr = err as { status?: number; type?: string };
+    if (statusErr?.type === 'entity.too.large' || statusErr?.status === 413) {
+      res.status(413).json({ error: 'حجم الملف كبير جداً، اختاري صورة أصغر' });
+      return;
+    }
+    if (err instanceof SyntaxError && statusErr?.status === 400) {
+      res.status(400).json({ error: 'بيانات الطلب غير صالحة' });
+      return;
+    }
+    res.status(500).json({ error: 'حصل خطأ في السيرفر، جربي تاني' });
+  });
+
   // Frontend middleware
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -743,11 +763,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
-        res.status(404).json({ error: 'Not found' });
-        return;
-      }
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

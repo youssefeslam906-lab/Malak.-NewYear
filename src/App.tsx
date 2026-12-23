@@ -69,8 +69,12 @@ export default function App() {
 
   const handleOpenAdmin = async () => {
     if (adminToken) {
-      await loadAdminContent(adminToken);
-      setAdminDrawerOpen(true);
+      try {
+        await loadAdminContent(adminToken);
+        setAdminDrawerOpen(true);
+      } catch {
+        setError('تعذر فتح لوحة التحكم حالياً، جرب تاني.');
+      }
       return;
     }
     setLoginModalOpen(true);
@@ -82,8 +86,12 @@ export default function App() {
     setAuthStatus((prev) =>
       prev ? { ...prev, configured: true, authenticated: true } : prev
     );
-    await loadAdminContent(newToken);
-    setAdminDrawerOpen(true);
+    try {
+      await loadAdminContent(newToken);
+      setAdminDrawerOpen(true);
+    } catch {
+      setError('تعذر تحميل بيانات لوحة التحكم.');
+    }
   };
 
   const handleAdminLogout = async () => {
@@ -285,7 +293,6 @@ export default function App() {
 
       {adminToken && adminContent && (
         <AdminDrawer
-          key={adminContent.settings.updatedAt}
           open={adminDrawerOpen}
           envManaged={Boolean(authStatus?.envManaged)}
           settings={adminContent.settings}

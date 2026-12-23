@@ -100,11 +100,12 @@ export function FireworksCanvas({
 
     spawnBurstRef.current = spawnRingBurst;
 
+    const timers: number[] = [];
     resize();
     if (active) {
       spawnRingBurst(width * 0.28, height * 0.26);
-      setTimeout(() => spawnRingBurst(width * 0.72, height * 0.22), 260);
-      setTimeout(() => spawnRingBurst(width * 0.52, height * 0.34), 680);
+      timers.push(window.setTimeout(() => spawnRingBurst(width * 0.72, height * 0.22), 260));
+      timers.push(window.setTimeout(() => spawnRingBurst(width * 0.52, height * 0.34), 680));
     }
 
     const animate = () => {
@@ -140,17 +141,21 @@ export function FireworksCanvas({
     rafId = requestAnimationFrame(animate);
     window.addEventListener('resize', resize);
     return () => {
+      timers.forEach((id) => window.clearTimeout(id));
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
     };
   }, [active, intensity]);
 
   useEffect(() => {
-    if (burstTrigger > 0) {
-      spawnBurstRef.current(window.innerWidth * 0.5, window.innerHeight * 0.42);
-      setTimeout(() => spawnBurstRef.current(window.innerWidth * 0.32, window.innerHeight * 0.32), 180);
-      setTimeout(() => spawnBurstRef.current(window.innerWidth * 0.68, window.innerHeight * 0.3), 340);
-    }
+    if (burstTrigger <= 0) return;
+    spawnBurstRef.current(window.innerWidth * 0.5, window.innerHeight * 0.42);
+    const t1 = window.setTimeout(() => spawnBurstRef.current(window.innerWidth * 0.32, window.innerHeight * 0.32), 180);
+    const t2 = window.setTimeout(() => spawnBurstRef.current(window.innerWidth * 0.68, window.innerHeight * 0.3), 340);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
   }, [burstTrigger]);
 
   return (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
 
 interface AudioControllerProps {
@@ -6,7 +6,6 @@ interface AudioControllerProps {
   autoPlayRequested: boolean;
 }
 
-// Gentle romantic music-box / soft pad chord loop (no external broken MP3 links)
 const CHORD_SEQUENCE = [
   [261.63, 329.63, 392.0, 493.88], // Cmaj7
   [220.0, 261.63, 329.63, 392.0],  // Am7
@@ -20,15 +19,16 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
   const ctxRef = useRef<AudioContext | null>(null);
   const timerRef = useRef<number | null>(null);
   const stepRef = useRef(0);
+  const cleanUrl = (audioUrl || '').trim();
 
-  const stopSynth = () => {
+  const stopSynth = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-  };
+  }, []);
 
-  const playGentleChord = (ctx: AudioContext) => {
+  const playGentleChord = useCallback((ctx: AudioContext) => {
     const chord = CHORD_SEQUENCE[stepRef.current % CHORD_SEQUENCE.length];
     stepRef.current += 1;
     const now = ctx.currentTime;
@@ -48,22 +48,13 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
       osc.start(now + idx * 0.22);
       osc.stop(now + idx * 0.22 + 3.4);
     });
-  };
+  }, []);
 
-  const startAudio = async () => {
-    if (audioUrl && audioUrl.trim().length > 0 && audioElRef.current) {
-      stopSynth();
-      try {
-        await audioElRef.current.play();
-        setIsPlaying(true);
-      } catch {
-        setIsPlaying(false);
-      }
-      return;
-    }
-
+  const startSynth = useCallback(async () => {
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!ctxRef.current) {
         ctxRef.current = new AudioCtx();
       }
@@ -81,15 +72,31 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
     } catch {
       setIsPlaying(false);
     }
-  };
+  }, [playGentleChord, stopSynth]);
 
-  const stopAudio = () => {
+  const startAudio = useCallback(async () => {
+    if (cleanUrl && audioElRef.current) {
+      stopSynth();
+      try {
+        await audioElRef.current.play();
+        setIsPlaying(true);
+        return;
+      } catch {
+        // Gracefully fall back to gentle ambient chords if custom URL fails to play
+        await startSynth();
+        return;
+      }
+    }
+    await startSynth();
+  }, [cleanUrl, startSynth, stopSynth]);
+
+  const stopAudio = useCallback(() => {
     if (audioElRef.current) {
       audioElRef.current.pause();
     }
     stopSynth();
     setIsPlaying(false);
-  };
+  }, [stopSynth]);
 
   const toggle = () => {
     if (isPlaying) {
@@ -106,6 +113,20 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoPlayRequested]);
 
+  // Switch cleanly when owner changes the custom audio URL while playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (cleanUrl) {
+      stopSynth();
+      void audioElRef.current?.play().catch(() => {
+        void startSynth();
+      });
+    } else {
+      void startSynth();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cleanUrl]);
+
   useEffect(() => {
     return () => {
       stopSynth();
@@ -113,18 +134,18 @@ export function AudioController({ audioUrl, autoPlayRequested }: AudioController
         void ctxRef.current.close();
       }
     };
-  }, []);
+  }, [stopSynth]);
 
   return (
     <>
-      {audioUrl && audioUrl.trim().length > 0 && (
-        <audio ref={audioElRef} src={audioUrl} loop preload="none" />
+      {cleanUrl && (
+        <audio ref={audioElRef} src={cleanUrl} loop preload="none" />
       )}
       <button
         type="button"
         onClick={toggle}
         aria-label={isPlaying ? 'إيقاف الأغنية' : 'تشغيل الأغنية'}
-        className="fixed bottom-4 left-4 z-40 inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#1a0811]/80 px-3.5 py-2 text-xs font-medium text-[#f8f1ee]/90 backdrop-blur-md transition hover:border-[#f0c969]/45 hover:text-[#f0c969] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0c969]"
+        className="fixed bottom-4 left-4 z-40 inline-flex cursor-pointer items-center gap-2 rounded-full border border-white/15 bg-[#1a0811]/80 px-3.5 py-2 text-xs font-medium text-[#f8f1ee]/90 backdrop-blur-md transition hover:border-[#f0c969]/45 hover:text-[#f0c969] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0c969]"
       >
         {isPlaying ? (
           <Volume2 className="h-3.5 w-3.5 text-[#f0c969]" />

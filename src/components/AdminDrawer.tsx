@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Check,
   ImagePlus,
@@ -23,6 +23,49 @@ interface AdminDrawerProps {
 }
 
 type TabKey = 'messages' | 'photos' | 'letter' | 'security';
+
+async function compressImageToDataUrl(file: File): Promise<string> {
+  // Keep GIFs untouched so animations stay intact if under 6MB
+  if (file.type === 'image/gif' && file.size <= 6 * 1024 * 1024) {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error('تعذر قراءة الملف'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('تعذر قراءة الملف'));
+    reader.onload = () => {
+      const src = String(reader.result);
+      const img = new Image();
+      img.onerror = () => reject(new Error('الملف المختار ليس صورة صالحة'));
+      img.onload = () => {
+        const maxDim = 1600;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(src);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export function AdminDrawer({
   open,
@@ -59,6 +102,28 @@ export function AdminDrawer({
   // Change password state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+
+  // Sync form fields when drawer opens or settings update, without losing active tab or notice
+  useEffect(() => {
+    setRecipientName(settings.recipientName);
+    setYearLabel(settings.yearLabel);
+    setCountdownTarget(settings.countdownTarget.slice(0, 16));
+    setCountdownNote(settings.countdownNote);
+    setLetterSalutation(settings.letterSalutation);
+    setLetterBody(settings.letterBody);
+    setLetterClosing(settings.letterClosing);
+    setQuestionTitle(settings.questionTitle);
+    setAudioUrl(settings.audioUrl);
+  }, [open, settings]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -110,13 +175,19 @@ export function AdminDrawer({
     setBusy(true);
     setNotice(null);
     try {
-      await fetch('/api/answer', {
+      const res = await fetch('/api/answer', {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({ answer: 'reset' }),
       });
+      if (!res.ok) {
+        showErr('تعذر إعادة تعيين الإجابة');
+        return;
+      }
       await onRefresh();
       showOk('تم إعادة تعيين إجابة السؤال');
+    } catch {
+      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
@@ -136,48 +207,61 @@ export function AdminDrawer({
       }
       await onRefresh();
       showOk('تم حذف الرسالة');
+    } catch {
+      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
   };
 
   const handleUploadFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      showErr('حجم الصورة لازم يكون أقل من 5 ميجا');
-      return;
-    }
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length === 0) return;
     setBusy(true);
     setNotice(null);
+    let uploaded = 0;
+    let lastError = '';
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('read failed'));
-        reader.readAsDataURL(file);
-      });
-      const res = await fetch('/api/memories/upload', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          dataUrl,
-          caption: photoCaption,
-          memoryDate: photoDate,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showErr(data.error || 'تعذر رفع الصورة');
-        return;
+      for (const file of files) {
+        try {
+          const dataUrl = await compressImageToDataUrl(file);
+          const res = await fetch('/api/memories/upload', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              dataUrl,
+              caption: files.length === 1 ? photoCaption : '',
+              memoryDate: files.length === 1 ? photoDate : '',
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!res.ok) {
+            lastError = data.error || 'تعذر رفع الصورة';
+          } else {
+            uploaded += 1;
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'تعذر قراءة أو رفع الصورة';
+        }
       }
-      setPhotoCaption('');
-      setPhotoDate('');
+      if (uploaded > 0) {
+        setPhotoCaption('');
+        setPhotoDate('');
+        await onRefresh();
+      }
       if (fileInputRef.current) fileInputRef.current.value = '';
-      await onRefresh();
-      showOk('تم رفع الصورة وحفظها في الداتابيز');
-    } catch {
-      showErr('تعذر قراءة أو رفع الصورة');
+
+      if (uploaded > 0 && !lastError) {
+        showOk(
+          uploaded === 1
+            ? 'تم رفع الصورة وحفظها في الداتابيز'
+            : `تم رفع ${uploaded} صور وحفظها في الداتابيز`
+        );
+      } else if (uploaded > 0 && lastError) {
+        showErr(`تم رفع ${uploaded} صور، وفشل بعضها: ${lastError}`);
+      } else {
+        showErr(lastError || 'تعذر رفع الصورة');
+      }
     } finally {
       setBusy(false);
     }
@@ -208,6 +292,8 @@ export function AdminDrawer({
       setPhotoDate('');
       await onRefresh();
       showOk('تم إضافة الصورة إلى ذكرياتنا');
+    } catch {
+      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
@@ -227,6 +313,8 @@ export function AdminDrawer({
       }
       await onRefresh();
       showOk('تم حذف الصورة');
+    } catch {
+      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
@@ -250,6 +338,8 @@ export function AdminDrawer({
       setCurrentPassword('');
       setNewPassword('');
       showOk('تم تغيير كلمة المرور بنجاح');
+    } catch {
+      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
@@ -323,6 +413,7 @@ export function AdminDrawer({
         <div className="flex-1 overflow-y-auto p-6">
           {notice && (
             <div
+              role="status"
               className={`mb-4 rounded-xl border px-3.5 py-2.5 text-xs ${
                 notice.type === 'ok'
                   ? 'border-[#f0c969]/35 bg-[#f0c969]/12 text-[#f6d98a]'
@@ -421,7 +512,8 @@ export function AdminDrawer({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    multiple
+                    accept="image/*"
                     onChange={(e) => void handleUploadFile(e)}
                     className="hidden"
                   />
@@ -429,10 +521,10 @@ export function AdminDrawer({
                     type="button"
                     disabled={busy}
                     onClick={() => fileInputRef.current?.click()}
-                    className="gold-button inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2 text-xs font-bold"
+                    className="gold-button inline-flex cursor-pointer items-center gap-2 rounded-full px-5 py-2 text-xs font-bold disabled:opacity-60"
                   >
                     <ImagePlus className="h-3.5 w-3.5" />
-                    <span>اختيار صورة من الجهاز</span>
+                    <span>{busy ? 'جاري رفع الصور...' : 'اختيار صور من الجهاز'}</span>
                   </button>
                 </div>
 
@@ -448,7 +540,7 @@ export function AdminDrawer({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="cursor-pointer rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-white transition hover:border-[#f0c969]/50 hover:text-[#f0c969]"
+                    className="cursor-pointer rounded-xl border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-white transition hover:border-[#f0c969]/50 hover:text-[#f0c969] disabled:opacity-60"
                   >
                     إضافة
                   </button>
@@ -472,7 +564,7 @@ export function AdminDrawer({
                       disabled={busy}
                       onClick={() => void handleDeleteMemory(m.id)}
                       aria-label="حذف الصورة"
-                      className="absolute top-2 left-2 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-rose-700"
+                      className="absolute top-2 left-2 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-rose-700 disabled:opacity-60"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -594,7 +686,7 @@ export function AdminDrawer({
                 className="gold-button inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-full px-6 py-2.5 text-sm font-bold disabled:opacity-60"
               >
                 <Check className="h-4 w-4" />
-                <span>حفظ التعديلات</span>
+                <span>{busy ? 'جاري الحفظ...' : 'حفظ التعديلات'}</span>
               </button>
             </form>
           )}
@@ -635,7 +727,7 @@ export function AdminDrawer({
                     disabled={busy}
                     className="gold-button min-h-[44px] w-full cursor-pointer rounded-full px-6 py-2.5 text-sm font-bold disabled:opacity-60"
                   >
-                    تغيير كلمة المرور
+                    {busy ? 'جاري التغيير...' : 'تغيير كلمة المرور'}
                   </button>
                 </form>
               )}
