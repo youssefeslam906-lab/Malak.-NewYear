@@ -1,0 +1,99 @@
+{
+  "entities": {
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Public configuration and content for Malak's New Year 2027 surprise page (no PII).",
+      "type": "object",
+      "properties": {
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "yearLabel": { "type": "string", "minLength": 1, "maxLength": 12 },
+        "countdownTarget": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "countdownNote": { "type": "string", "maxLength": 160 },
+        "letterSalutation": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "letterBody": { "type": "string", "maxLength": 4000 },
+        "letterClosing": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "questionTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "questionAnswer": { "type": "string", "enum": ["yes", ""] },
+        "questionAnsweredAt": { "type": "string", "format": "date-time" },
+        "audioUrl": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "recipientName",
+        "yearLabel",
+        "countdownTarget",
+        "countdownNote",
+        "letterSalutation",
+        "letterBody",
+        "letterClosing",
+        "questionTitle",
+        "questionAnswer",
+        "audioUrl",
+        "updatedAt"
+      ]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "Public Polaroid memory photo displayed in the fairy-light gallery.",
+      "type": "object",
+      "properties": {
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 250000 },
+        "caption": { "type": "string", "maxLength": 200 },
+        "memoryDate": { "type": "string", "maxLength": 80 },
+        "sortOrder": { "type": "number" },
+        "imageScale": { "type": "number" },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "imageUrl",
+        "caption",
+        "memoryDate",
+        "sortOrder",
+        "imageScale",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MessageItem": {
+      "title": "MessageItem",
+      "description": "Private note submitted by Malak from the message box; readable and deletable only by the admin.",
+      "type": "object",
+      "properties": {
+        "mood": { "type": "string", "maxLength": 60 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mood", "body", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Optional trusted admin marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["admin"] }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Singleton surprise settings document at /settings/main."
+    },
+    "/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Ordered collection of public Polaroid photos for the memories gallery."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MessageItem" },
+      "description": "Inbox of private messages submitted by Malak; admin-only read/delete."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin UIDs (read-only by self, never writable by clients)."
+    }
+  }
+}

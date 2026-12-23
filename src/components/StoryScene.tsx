@@ -48,7 +48,7 @@ export function StoryScene({
 }: StorySceneProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [selectedMemory, setSelectedMemory] = useState<MemoryItem | null>(null);
-  const [brokenImages, setBrokenImages] = useState<Record<number, boolean>>({});
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [thinkCount, setThinkCount] = useState(0);
   const [answering, setAnswering] = useState(false);
 

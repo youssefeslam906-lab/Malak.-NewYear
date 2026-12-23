@@ -1,4 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  Timestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { Lock, Settings } from 'lucide-react';
 import { AdminDrawer } from './components/AdminDrawer';
 import { AudioController } from './components/AudioController';
@@ -9,102 +24,182 @@ import { FireworksCanvas } from './components/FireworksCanvas';
 import { PasswordGate } from './components/PasswordGate';
 import { StarfieldCanvas } from './components/StarfieldCanvas';
 import { StoryScene } from './components/StoryScene';
-import type { AppContent, AppStage, AuthStatus, PublicContent } from './types';
+import {
+  ADMIN_EMAIL,
+  auth,
+  db,
+  DEFAULT_SETTINGS,
+  handleFirestoreError,
+  INITIAL_MEMORIES,
+  OperationType,
+} from './firebase';
+import type { AppStage, MemoryItem, MessageItem, SiteSettings } from './types';
+
+function toIsoString(value: unknown): string {
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (typeof value === 'string') return value;
+  return new Date().toISOString();
+}
 
 export default function App() {
-  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [publicContent, setPublicContent] = useState<PublicContent | null>(null);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminContent, setAdminContent] = useState<AppContent | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+
+  const [settings, setSettings] = useState<SiteSettings>(DEFAULT_SETTINGS);
+  const [hasCloudSettings, setHasCloudSettings] = useState(false);
+  const [memories, setMemories] = useState<MemoryItem[]>(
+    INITIAL_MEMORIES.map((m) => ({ ...m, createdAt: '' }))
+  );
+  const [messages, setMessages] = useState<MessageItem[]>([]);
 
   const [stage, setStage] = useState<AppStage>('countdown');
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const [burstTrigger, setBurstTrigger] = useState(0);
   const [autoPlayAudio, setAutoPlayAudio] = useState(false);
 
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [adminDrawerOpen, setAdminDrawerOpen] = useState(false);
 
-  const loadPublic = useCallback(async () => {
-    const [statusRes, contentRes] = await Promise.all([
-      fetch('/api/auth/status'),
-      fetch('/api/public/content'),
-    ]);
-    if (!statusRes.ok || !contentRes.ok) {
-      throw new Error('تعذر تحميل البيانات');
-    }
-    const statusData = (await statusRes.json()) as AuthStatus;
-    const contentData = (await contentRes.json()) as PublicContent;
-    setAuthStatus(statusData);
-    setPublicContent(contentData);
-  }, []);
-
-  const loadAdminContent = useCallback(async (activeToken: string) => {
-    const res = await fetch('/api/content', {
-      headers: { Authorization: `Bearer ${activeToken}` },
-    });
-    if (res.status === 401) {
-      setAdminToken(null);
-      setAdminContent(null);
-      setAdminDrawerOpen(false);
-      setLoginModalOpen(true);
-      return;
-    }
-    if (!res.ok) throw new Error('تعذر تحميل لوحة التحكم');
-    const data = (await res.json()) as AppContent;
-    setAdminContent(data);
-    setPublicContent({
-      settings: data.settings,
-      memories: data.memories,
-      messagesCount: data.messages.length,
-    });
-  }, []);
+  const isAdmin = Boolean(
+    currentUser && currentUser.email === ADMIN_EMAIL && currentUser.emailVerified
+  );
 
   useEffect(() => {
-    loadPublic()
-      .catch(() => setError('تعذر الاتصال بقاعدة البيانات، جربي إعادة تحميل الصفحة.'))
-      .finally(() => setLoading(false));
-  }, [loadPublic]);
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const loadPublicData = useCallback(async () => {
+    try {
+      const settingsSnap = await getDoc(doc(db, 'settings', 'main'));
+      if (settingsSnap.exists()) {
+        const d = settingsSnap.data();
+        setHasCloudSettings(true);
+        setSettings({
+          recipientName: String(d.recipientName || 'ملك'),
+          yearLabel: String(d.yearLabel || '2027'),
+          countdownTarget: String(d.countdownTarget || '2027-01-01T00:00:00'),
+          countdownNote: String(d.countdownNote || ''),
+          letterSalutation: String(d.letterSalutation || 'ملك،'),
+          letterBody: String(d.letterBody || ''),
+          letterClosing: String(d.letterClosing || 'حبيبك'),
+          questionTitle: String(d.questionTitle || 'نكمّل 2027 سوا؟'),
+          questionAnswer: d.questionAnswer === 'yes' ? 'yes' : '',
+          questionAnsweredAt: d.questionAnsweredAt ? toIsoString(d.questionAnsweredAt) : null,
+          audioUrl: String(d.audioUrl || ''),
+          updatedAt: toIsoString(d.updatedAt),
+        });
+      } else {
+        setHasCloudSettings(false);
+        setSettings(DEFAULT_SETTINGS);
+      }
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.GET, 'settings/main');
+      } catch {
+        // Keep graceful default view if Firestore is momentarily offline
+      }
+    }
+
+    try {
+      const memQuery = query(
+        collection(db, 'memories'),
+        where('visibility', '==', 'public'),
+        limit(50)
+      );
+      const memSnap = await getDocs(memQuery);
+      if (!memSnap.empty) {
+        const loaded: MemoryItem[] = memSnap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              imageUrl: String(d.imageUrl || ''),
+              caption: String(d.caption || ''),
+              memoryDate: String(d.memoryDate || ''),
+              sortOrder: Number(d.sortOrder || 0),
+              imageScale: Number(d.imageScale || 1),
+              visibility: 'public' as const,
+              createdAt: toIsoString(d.createdAt),
+            };
+          })
+          .sort((a, b) => a.sortOrder - b.sortOrder);
+        setMemories(loaded);
+      } else {
+        setMemories(INITIAL_MEMORIES.map((m) => ({ ...m, createdAt: '' })));
+      }
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'memories');
+      } catch {
+        // Keep bundled preserved photos visible
+      }
+    }
+  }, []);
+
+  const loadAdminMessages = useCallback(async () => {
+    if (!authReady || !isAdmin) return;
+    try {
+      const msgQuery = query(
+        collection(db, 'messages'),
+        orderBy('createdAt', 'desc'),
+        limit(100)
+      );
+      const msgSnap = await getDocs(msgQuery);
+      setMessages(
+        msgSnap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            mood: String(d.mood || ''),
+            body: String(d.body || ''),
+            createdAt: toIsoString(d.createdAt),
+          };
+        })
+      );
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'messages');
+      } catch {
+        // Handled cleanly via console log inside handleFirestoreError
+      }
+    }
+  }, [authReady, isAdmin]);
+
+  useEffect(() => {
+    loadPublicData().finally(() => setLoading(false));
+  }, [loadPublicData]);
+
+  useEffect(() => {
+    if (authReady && isAdmin) {
+      void loadAdminMessages();
+    } else {
+      setMessages([]);
+    }
+  }, [authReady, isAdmin, loadAdminMessages]);
 
   const handleOpenAdmin = async () => {
-    if (adminToken) {
-      try {
-        await loadAdminContent(adminToken);
-        setAdminDrawerOpen(true);
-      } catch {
-        setError('تعذر فتح لوحة التحكم حالياً، جرب تاني.');
-      }
+    if (isAdmin) {
+      await Promise.all([loadPublicData(), loadAdminMessages()]);
+      setAdminDrawerOpen(true);
       return;
     }
     setLoginModalOpen(true);
   };
 
-  const handleAdminAuthenticated = async (newToken: string) => {
-    setAdminToken(newToken);
+  const handleAdminAuthenticated = async (user: User) => {
+    setCurrentUser(user);
     setLoginModalOpen(false);
-    setAuthStatus((prev) =>
-      prev ? { ...prev, configured: true, authenticated: true } : prev
-    );
-    try {
-      await loadAdminContent(newToken);
-      setAdminDrawerOpen(true);
-    } catch {
-      setError('تعذر تحميل بيانات لوحة التحكم.');
-    }
+    setAdminDrawerOpen(true);
   };
 
   const handleAdminLogout = async () => {
-    if (adminToken) {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
-    }
-    setAdminToken(null);
-    setAdminContent(null);
+    await signOut(auth).catch(() => {});
     setAdminDrawerOpen(false);
-    await loadPublic();
+    setMessages([]);
   };
 
   const handleStartCelebration = () => {
@@ -124,63 +219,52 @@ export default function App() {
   };
 
   const handleAnswerYes = async () => {
-    const res = await fetch('/api/public/answer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answer: 'yes' }),
-    });
-    if (!res.ok) return;
-    const result = (await res.json()) as {
-      questionAnswer: string | null;
-      questionAnsweredAt: string | null;
-    };
-    setPublicContent((prev) =>
-      prev
-        ? {
-            ...prev,
-            settings: {
-              ...prev.settings,
-              questionAnswer: result.questionAnswer,
-              questionAnsweredAt: result.questionAnsweredAt,
-            },
-          }
-        : prev
-    );
+    setSettings((prev) => ({
+      ...prev,
+      questionAnswer: 'yes',
+      questionAnsweredAt: new Date().toISOString(),
+    }));
+
+    if (!hasCloudSettings) {
+      return;
+    }
+
+    try {
+      await updateDoc(doc(db, 'settings', 'main'), {
+        questionAnswer: 'yes',
+        questionAnsweredAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, 'settings/main');
+    }
   };
 
   const handleSendMessage = async (mood: string, body: string) => {
-    const res = await fetch('/api/public/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mood, body }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      messagesCount?: number;
-      error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || 'حصلت مشكلة في حفظ الرسالة');
+    const cleanMood = mood.trim().slice(0, 60);
+    const cleanBody = body.trim().slice(0, 2000);
+    if (!cleanBody) {
+      throw new Error('اكتبي رسالة الأول قبل ما تبعتي');
     }
-    setPublicContent((prev) =>
-      prev
-        ? {
-            ...prev,
-            messagesCount: data.messagesCount ?? prev.messagesCount + 1,
-          }
-        : prev
-    );
-    if (adminToken) {
-      void loadAdminContent(adminToken);
+    try {
+      await addDoc(collection(db, 'messages'), {
+        mood: cleanMood,
+        body: cleanBody,
+        createdAt: serverTimestamp(),
+      });
+      if (isAdmin) {
+        await loadAdminMessages();
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'messages');
     }
   };
 
-  const handleRefreshAdmin = async () => {
-    if (!adminToken) return;
-    await loadAdminContent(adminToken);
+  const handleRefreshAll = async () => {
+    await Promise.all([loadPublicData(), loadAdminMessages()]);
   };
 
-  const fireworksActive = Boolean(publicContent && stage === 'celebration');
+  const fireworksActive = stage === 'celebration';
   const fireworksIntensity = stage === 'celebration' ? 'celebration' : 'ambient';
 
   return (
@@ -192,8 +276,8 @@ export default function App() {
         burstTrigger={burstTrigger}
       />
 
-      {/* Subtle top-left button to access password-only Admin Control Panel anytime */}
-      {!loading && publicContent && (
+      {/* Subtle top-left button to open the Firebase-protected Admin Control Panel */}
+      {!loading && (
         <button
           type="button"
           onClick={() => void handleOpenAdmin()}
@@ -201,69 +285,48 @@ export default function App() {
           title="لوحة التحكم"
           className="fixed top-4 left-4 z-40 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-[#1a0811]/65 text-[#cbb2ba]/75 backdrop-blur-md transition hover:border-[#f0c969]/45 hover:text-[#f0c969] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0c969]"
         >
-          {adminToken ? <Settings className="h-4 w-4" /> : <Lock className="h-3.5 w-3.5" />}
+          {isAdmin ? <Settings className="h-4 w-4" /> : <Lock className="h-3.5 w-3.5" />}
         </button>
       )}
 
-      {loading && (
+      {loading ? (
         <main className="relative z-20 flex min-h-dvh items-center justify-center">
           <p className="font-arabic-display animate-pulse text-2xl text-[#f0c969]">
             جاري التحميل...
           </p>
         </main>
-      )}
-
-      {!loading && error && !publicContent && (
-        <main className="relative z-20 flex min-h-dvh flex-col items-center justify-center px-6 text-center">
-          <p className="text-sm text-rose-200">{error}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setLoading(true);
-              setError('');
-              loadPublic()
-                .catch(() => setError('تعذر الاتصال بقاعدة البيانات، جربي إعادة تحميل الصفحة.'))
-                .finally(() => setLoading(false));
-            }}
-            className="gold-button mt-5 cursor-pointer rounded-full px-6 py-2.5 text-sm font-bold"
-          >
-            إعادة المحاولة
-          </button>
-        </main>
-      )}
-
-      {!loading && publicContent && (
+      ) : (
         <>
           {stage === 'countdown' && (
             <CountdownScene
-              yearLabel={publicContent.settings.yearLabel}
-              targetDate={publicContent.settings.countdownTarget}
-              note={publicContent.settings.countdownNote}
+              yearLabel={settings.yearLabel}
+              targetDate={settings.countdownTarget}
+              note={settings.countdownNote}
               onStartCelebration={handleStartCelebration}
             />
           )}
 
           {stage === 'celebration' && (
             <CelebrationScene
-              recipientName={publicContent.settings.recipientName}
+              recipientName={settings.recipientName}
               onContinue={handleCelebrationDone}
             />
           )}
 
           {stage === 'envelope' && (
             <EnvelopeScene
-              recipientName={publicContent.settings.recipientName}
-              letterSalutation={publicContent.settings.letterSalutation}
+              recipientName={settings.recipientName}
+              letterSalutation={settings.letterSalutation}
               onOpened={handleEnvelopeOpened}
             />
           )}
 
           {stage === 'story' && (
             <StoryScene
-              settings={publicContent.settings}
-              memories={publicContent.memories}
-              messagesCount={publicContent.messagesCount}
-              isAdminLoggedIn={Boolean(adminToken)}
+              settings={settings}
+              memories={memories}
+              messagesCount={messages.length}
+              isAdminLoggedIn={isAdmin}
               onAnswerYes={handleAnswerYes}
               onSendMessage={handleSendMessage}
               onCelebrateBurst={() => setBurstTrigger((prev) => prev + 1)}
@@ -276,31 +339,29 @@ export default function App() {
           )}
 
           <AudioController
-            audioUrl={publicContent.settings.audioUrl}
+            audioUrl={settings.audioUrl}
             autoPlayRequested={autoPlayAudio}
           />
         </>
       )}
 
-      {authStatus && (
-        <PasswordGate
-          open={loginModalOpen}
-          authStatus={authStatus}
-          onClose={() => setLoginModalOpen(false)}
-          onAuthenticated={(t) => void handleAdminAuthenticated(t)}
-        />
-      )}
+      <PasswordGate
+        open={loginModalOpen}
+        currentUser={currentUser}
+        onClose={() => setLoginModalOpen(false)}
+        onAuthenticated={(u) => void handleAdminAuthenticated(u)}
+      />
 
-      {adminToken && adminContent && (
+      {isAdmin && currentUser && (
         <AdminDrawer
           open={adminDrawerOpen}
-          envManaged={Boolean(authStatus?.envManaged)}
-          settings={adminContent.settings}
-          memories={adminContent.memories}
-          messages={adminContent.messages}
-          token={adminToken}
+          adminEmail={currentUser.email || ADMIN_EMAIL}
+          hasCloudSettings={hasCloudSettings}
+          settings={settings}
+          memories={memories}
+          messages={messages}
           onClose={() => setAdminDrawerOpen(false)}
-          onRefresh={handleRefreshAdmin}
+          onRefresh={handleRefreshAll}
           onLogout={() => void handleAdminLogout()}
         />
       )}

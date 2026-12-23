@@ -1,0 +1,185 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'youssefeslam906@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+          'recipientName',
+          'yearLabel',
+          'countdownTarget',
+          'countdownNote',
+          'letterSalutation',
+          'letterBody',
+          'letterClosing',
+          'questionTitle',
+          'questionAnswer',
+          'audioUrl',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'recipientName',
+          'yearLabel',
+          'countdownTarget',
+          'countdownNote',
+          'letterSalutation',
+          'letterBody',
+          'letterClosing',
+          'questionTitle',
+          'questionAnswer',
+          'questionAnsweredAt',
+          'audioUrl',
+          'updatedAt'
+        ])
+        && data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 60
+        && data.yearLabel is string && data.yearLabel.size() >= 1 && data.yearLabel.size() <= 12
+        && data.countdownTarget is string && data.countdownTarget.size() >= 1 && data.countdownTarget.size() <= 40
+        && data.countdownNote is string && data.countdownNote.size() <= 160
+        && data.letterSalutation is string && data.letterSalutation.size() >= 1 && data.letterSalutation.size() <= 80
+        && data.letterBody is string && data.letterBody.size() <= 4000
+        && data.letterClosing is string && data.letterClosing.size() >= 1 && data.letterClosing.size() <= 80
+        && data.questionTitle is string && data.questionTitle.size() >= 1 && data.questionTitle.size() <= 120
+        && data.questionAnswer is string && (data.questionAnswer == 'yes' || data.questionAnswer == '')
+        && (!('questionAnsweredAt' in data) || data.questionAnsweredAt == null || data.questionAnsweredAt is timestamp)
+        && data.audioUrl is string && data.audioUrl.size() <= 1000
+        && (data.audioUrl == '' || data.audioUrl.matches('^https?://.*'))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemory(data) {
+      return data.keys().hasAll([
+          'imageUrl',
+          'caption',
+          'memoryDate',
+          'sortOrder',
+          'imageScale',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'imageUrl',
+          'caption',
+          'memoryDate',
+          'sortOrder',
+          'imageScale',
+          'visibility',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 250000
+        && (
+          data.imageUrl.matches('^https?://.*') ||
+          data.imageUrl.matches('^/memories/[a-zA-Z0-9_\\-\\.]+$') ||
+          data.imageUrl.matches('^/src/assets/images/[a-zA-Z0-9_\\-\\.]+$') ||
+          data.imageUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        )
+        && data.caption is string && data.caption.size() <= 200
+        && data.memoryDate is string && data.memoryDate.size() <= 80
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100000
+        && data.imageScale is number && data.imageScale >= 1 && data.imageScale <= 2
+        && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['mood', 'body', 'createdAt'])
+        && data.keys().hasOnly(['mood', 'body', 'createdAt'])
+        && data.mood is string && data.mood.size() <= 60
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'main';
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && settingId == 'main'
+        && isValidSettings(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(settingId)
+        && settingId == 'main'
+        && isValidSettings(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().questionAnswer == ''
+            && incoming().questionAnswer == 'yes'
+            && incoming().questionAnsweredAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['questionAnswer', 'questionAnsweredAt', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /memories/{memoryId} {
+      allow get: if isValidId(memoryId) && existing().visibility == 'public';
+      allow list: if resource.data.visibility == 'public';
+      allow create: if isValidId(memoryId)
+        && isValidMemory(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(memoryId)
+        && isValidMemory(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'imageUrl',
+          'caption',
+          'memoryDate',
+          'sortOrder',
+          'imageScale',
+          'visibility',
+          'updatedAt'
+        ])
+        && isAdmin();
+      allow delete: if isValidId(memoryId) && isAdmin();
+    }
+
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(messageId)
+        && isValidMessage(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+  }
+}

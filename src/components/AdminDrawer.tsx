@@ -1,40 +1,46 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
   Check,
+  Database,
   ImagePlus,
-  KeyRound,
   LogOut,
   MessageSquareHeart,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  db,
+  DEFAULT_SETTINGS,
+  handleFirestoreError,
+  INITIAL_MEMORIES,
+  OperationType,
+} from '../firebase';
 import type { MemoryItem, MessageItem, SiteSettings } from '../types';
 
 interface AdminDrawerProps {
   open: boolean;
-  envManaged: boolean;
+  adminEmail: string;
+  hasCloudSettings: boolean;
   settings: SiteSettings;
   memories: MemoryItem[];
   messages: MessageItem[];
-  token: string;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onLogout: () => void;
 }
 
-type TabKey = 'messages' | 'photos' | 'letter' | 'security';
+type TabKey = 'messages' | 'photos' | 'letter';
 
-async function compressImageToDataUrl(file: File): Promise<string> {
-  // Keep GIFs untouched so animations stay intact if under 6MB
-  if (file.type === 'image/gif' && file.size <= 6 * 1024 * 1024) {
-    return await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error('تعذر قراءة الملف'));
-      reader.readAsDataURL(file);
-    });
-  }
-
+async function compressForFirestore(file: File): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('تعذر قراءة الملف'));
@@ -43,23 +49,34 @@ async function compressImageToDataUrl(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error('الملف المختار ليس صورة صالحة'));
       img.onload = () => {
-        const maxDim = 1600;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
+        const tryEncode = (maxDim: number, quality: number): string => {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const ratio = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * ratio);
+            height = Math.round(height * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return src;
+          ctx.drawImage(img, 0, 0, width, height);
+          return canvas.toDataURL('image/jpeg', quality);
+        };
+
+        let result = tryEncode(720, 0.78);
+        if (result.length > 235000) {
+          result = tryEncode(580, 0.68);
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(src);
+        if (result.length > 235000) {
+          result = tryEncode(460, 0.6);
+        }
+        if (result.length > 248000) {
+          reject(new Error('حجم الصورة كبير جداً، استخدم رابط صورة خارجي'));
           return;
         }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.86));
+        resolve(result);
       };
       img.src = src;
     };
@@ -67,13 +84,18 @@ async function compressImageToDataUrl(file: File): Promise<string> {
   });
 }
 
+function makeDocId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
 export function AdminDrawer({
   open,
-  envManaged,
+  adminEmail,
+  hasCloudSettings,
   settings,
   memories,
   messages,
-  token,
   onClose,
   onRefresh,
   onLogout,
@@ -82,7 +104,6 @@ export function AdminDrawer({
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Letter form state
   const [recipientName, setRecipientName] = useState(settings.recipientName);
   const [yearLabel, setYearLabel] = useState(settings.yearLabel);
   const [countdownTarget, setCountdownTarget] = useState(settings.countdownTarget.slice(0, 16));
@@ -93,17 +114,11 @@ export function AdminDrawer({
   const [questionTitle, setQuestionTitle] = useState(settings.questionTitle);
   const [audioUrl, setAudioUrl] = useState(settings.audioUrl);
 
-  // Add photo state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [photoCaption, setPhotoCaption] = useState('');
   const [photoDate, setPhotoDate] = useState('');
   const [photoUrlInput, setPhotoUrlInput] = useState('');
 
-  // Change password state
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-
-  // Sync form fields when drawer opens or settings update, without losing active tab or notice
   useEffect(() => {
     setRecipientName(settings.recipientName);
     setYearLabel(settings.yearLabel);
@@ -127,13 +142,69 @@ export function AdminDrawer({
 
   if (!open) return null;
 
-  const authHeaders = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-
   const showOk = (text: string) => setNotice({ type: 'ok', text });
   const showErr = (text: string) => setNotice({ type: 'err', text });
+
+  const ensureSettingsExists = async (overrides?: Partial<SiteSettings>) => {
+    const cleanAudio = (overrides?.audioUrl ?? audioUrl).trim();
+    if (cleanAudio && !/^https?:\/\//i.test(cleanAudio)) {
+      throw new Error('رابط الأغنية يجب أن يبدأ بـ http:// أو https://');
+    }
+    const payload = {
+      recipientName: (overrides?.recipientName ?? recipientName).trim().slice(0, 60) || 'ملك',
+      yearLabel: (overrides?.yearLabel ?? yearLabel).trim().slice(0, 12) || '2027',
+      countdownTarget:
+        ((overrides?.countdownTarget ?? countdownTarget).trim() || '2027-01-01T00:00:00').slice(
+          0,
+          40
+        ),
+      countdownNote: (overrides?.countdownNote ?? countdownNote).trim().slice(0, 160),
+      letterSalutation:
+        (overrides?.letterSalutation ?? letterSalutation).trim().slice(0, 80) || 'ملك،',
+      letterBody: (overrides?.letterBody ?? letterBody).trim().slice(0, 4000),
+      letterClosing: (overrides?.letterClosing ?? letterClosing).trim().slice(0, 80) || 'حبيبك',
+      questionTitle:
+        (overrides?.questionTitle ?? questionTitle).trim().slice(0, 120) || 'نكمّل 2027 سوا؟',
+      questionAnswer: (overrides?.questionAnswer ?? settings.questionAnswer) === 'yes' ? 'yes' : '',
+      audioUrl: cleanAudio.slice(0, 1000),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await setDoc(doc(db, 'settings', 'main'), payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'settings/main');
+    }
+  };
+
+  const handleSeedCloudDatabase = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ensureSettingsExists(DEFAULT_SETTINGS);
+      for (const item of INITIAL_MEMORIES) {
+        try {
+          await setDoc(doc(db, 'memories', item.id), {
+            imageUrl: item.imageUrl,
+            caption: item.caption,
+            memoryDate: item.memoryDate,
+            sortOrder: item.sortOrder,
+            imageScale: item.imageScale,
+            visibility: 'public',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, `memories/${item.id}`);
+        }
+      }
+      await onRefresh();
+      showOk('تم حفظ البيانات الافتراضية والصور الـ 6 في قاعدة بيانات Firestore بنجاح');
+    } catch (err) {
+      showErr(err instanceof Error ? err.message : 'تعذر تهيئة قاعدة البيانات');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
@@ -142,30 +213,11 @@ export function AdminDrawer({
     try {
       const normalizedTarget =
         countdownTarget.length === 16 ? `${countdownTarget}:00` : countdownTarget;
-      const res = await fetch('/api/settings', {
-        method: 'PUT',
-        headers: authHeaders,
-        body: JSON.stringify({
-          recipientName,
-          yearLabel,
-          countdownTarget: normalizedTarget,
-          countdownNote,
-          letterSalutation,
-          letterBody,
-          letterClosing,
-          questionTitle,
-          audioUrl,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showErr(data.error || 'تعذر حفظ التعديلات');
-        return;
-      }
+      await ensureSettingsExists({ countdownTarget: normalizedTarget });
       await onRefresh();
-      showOk('تم حفظ تعديلات الجواب والإعدادات في الداتابيز');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
+      showOk('تم حفظ تعديلات الجواب والإعدادات في Firebase');
+    } catch (err) {
+      showErr(err instanceof Error ? err.message : 'تعذر حفظ التعديلات');
     } finally {
       setBusy(false);
     }
@@ -175,40 +227,38 @@ export function AdminDrawer({
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/answer', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ answer: 'reset' }),
-      });
-      if (!res.ok) {
-        showErr('تعذر إعادة تعيين الإجابة');
-        return;
+      if (hasCloudSettings) {
+        await updateDoc(doc(db, 'settings', 'main'), {
+          questionAnswer: '',
+          questionAnsweredAt: null,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await ensureSettingsExists({ questionAnswer: '' });
       }
       await onRefresh();
       showOk('تم إعادة تعيين إجابة السؤال');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
+    } catch (error) {
+      showErr('تعذر إعادة تعيين الإجابة');
+      console.error(error);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteMessage = async (id: number) => {
+  const handleDeleteMessage = async (id: string) => {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch(`/api/messages/${id}`, {
-        method: 'DELETE',
-        headers: authHeaders,
-      });
-      if (!res.ok) {
-        showErr('تعذر حذف الرسالة');
-        return;
-      }
+      await deleteDoc(doc(db, 'messages', id));
       await onRefresh();
       showOk('تم حذف الرسالة');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.DELETE, `messages/${id}`);
+      } catch {
+        showErr('تعذر حذف الرسالة');
+      }
     } finally {
       setBusy(false);
     }
@@ -221,27 +271,27 @@ export function AdminDrawer({
     setNotice(null);
     let uploaded = 0;
     let lastError = '';
+    const maxOrder = memories.reduce((m, item) => Math.max(m, item.sortOrder || 0), 0);
+
     try {
-      for (const file of files) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
         try {
-          const dataUrl = await compressImageToDataUrl(file);
-          const res = await fetch('/api/memories/upload', {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify({
-              dataUrl,
-              caption: files.length === 1 ? photoCaption : '',
-              memoryDate: files.length === 1 ? photoDate : '',
-            }),
+          const dataUrl = await compressForFirestore(file);
+          const id = makeDocId('mem');
+          await setDoc(doc(db, 'memories', id), {
+            imageUrl: dataUrl,
+            caption: (files.length === 1 ? photoCaption : '').trim().slice(0, 200),
+            memoryDate: (files.length === 1 ? photoDate : '').trim().slice(0, 80),
+            sortOrder: maxOrder + i + 1,
+            imageScale: 1,
+            visibility: 'public',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
-          const data = (await res.json().catch(() => ({}))) as { error?: string };
-          if (!res.ok) {
-            lastError = data.error || 'تعذر رفع الصورة';
-          } else {
-            uploaded += 1;
-          }
+          uploaded += 1;
         } catch (err) {
-          lastError = err instanceof Error ? err.message : 'تعذر قراءة أو رفع الصورة';
+          lastError = err instanceof Error ? err.message : 'تعذر رفع الصورة';
         }
       }
       if (uploaded > 0) {
@@ -250,12 +300,11 @@ export function AdminDrawer({
         await onRefresh();
       }
       if (fileInputRef.current) fileInputRef.current.value = '';
-
       if (uploaded > 0 && !lastError) {
         showOk(
           uploaded === 1
-            ? 'تم رفع الصورة وحفظها في الداتابيز'
-            : `تم رفع ${uploaded} صور وحفظها في الداتابيز`
+            ? 'تم رفع الصورة وحفظها في Firebase'
+            : `تم رفع ${uploaded} صور وحفظها في Firebase`
         );
       } else if (uploaded > 0 && lastError) {
         showErr(`تم رفع ${uploaded} صور، وفشل بعضها: ${lastError}`);
@@ -269,77 +318,54 @@ export function AdminDrawer({
 
   const handleAddPhotoUrl = async (e: FormEvent) => {
     e.preventDefault();
-    if (!photoUrlInput.trim()) return;
+    const cleanUrl = photoUrlInput.trim();
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      showErr('أدخل رابط صورة يبدأ بـ http:// أو https://');
+      return;
+    }
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/memories', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          imageUrl: photoUrlInput.trim(),
-          caption: photoCaption,
-          memoryDate: photoDate,
-        }),
+      const maxOrder = memories.reduce((m, item) => Math.max(m, item.sortOrder || 0), 0);
+      await addDoc(collection(db, 'memories'), {
+        imageUrl: cleanUrl.slice(0, 1000),
+        caption: photoCaption.trim().slice(0, 200),
+        memoryDate: photoDate.trim().slice(0, 80),
+        sortOrder: maxOrder + 1,
+        imageScale: 1,
+        visibility: 'public',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showErr(data.error || 'رابط الصورة غير صالح');
-        return;
-      }
       setPhotoUrlInput('');
       setPhotoCaption('');
       setPhotoDate('');
       await onRefresh();
-      showOk('تم إضافة الصورة إلى ذكرياتنا');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
+      showOk('تم إضافة الصورة إلى قاعدة بيانات Firebase');
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.CREATE, 'memories');
+      } catch {
+        showErr('تعذر إضافة الصورة');
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteMemory = async (id: number) => {
+  const handleDeleteMemory = async (id: string) => {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await fetch(`/api/memories/${id}`, {
-        method: 'DELETE',
-        headers: authHeaders,
-      });
-      if (!res.ok) {
-        showErr('تعذر حذف الصورة');
-        return;
-      }
+      await deleteDoc(doc(db, 'memories', id));
       await onRefresh();
       showOk('تم حذف الصورة');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleChangePassword = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showErr(data.error || 'تعذر تغيير كلمة المرور');
-        return;
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.DELETE, `memories/${id}`);
+      } catch {
+        showErr('تعذر حذف الصورة');
       }
-      setCurrentPassword('');
-      setNewPassword('');
-      showOk('تم تغيير كلمة المرور بنجاح');
-    } catch {
-      showErr('تعذر الاتصال بالسيرفر');
     } finally {
       setBusy(false);
     }
@@ -349,7 +375,6 @@ export function AdminDrawer({
     { id: 'messages', label: `الرسائل (${messages.length})` },
     { id: 'photos', label: `الصور (${memories.length})` },
     { id: 'letter', label: 'الجواب والموعد' },
-    { id: 'security', label: 'كلمة المرور' },
   ];
 
   return (
@@ -365,9 +390,14 @@ export function AdminDrawer({
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
-          <h2 className="font-arabic-display text-2xl font-bold text-[#fff8f5]">
-            لوحة التحكم
-          </h2>
+          <div>
+            <h2 className="font-arabic-display text-2xl font-bold text-[#fff8f5]">
+              لوحة التحكم
+            </h2>
+            <p className="text-[10px] text-[#b89ca4]" dir="ltr">
+              {adminEmail}
+            </p>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -375,7 +405,7 @@ export function AdminDrawer({
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[11px] font-medium text-[#d8c1c8] transition hover:border-rose-400/40 hover:text-rose-200"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>قفل اللوحة</span>
+              <span>خروج</span>
             </button>
             <button
               type="button"
@@ -411,6 +441,23 @@ export function AdminDrawer({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
+          {!hasCloudSettings && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#f0c969]/35 bg-[#f0c969]/10 p-4 text-xs text-[#f6d98a]">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 shrink-0" />
+                <span>اضغط لحفظ الجواب الافتراضي وصورك الـ 6 لأول مرة في Firebase.</span>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSeedCloudDatabase()}
+                className="gold-button cursor-pointer rounded-full px-4 py-1.5 text-[11px] font-bold"
+              >
+                حفظ البيانات والصور
+              </button>
+            </div>
+          )}
+
           {notice && (
             <div
               role="status"
@@ -450,7 +497,7 @@ export function AdminDrawer({
 
               {messages.length === 0 ? (
                 <p className="py-8 text-center text-sm text-[#b89ca4]">
-                  لسه مفيش رسائل محفوظة في قاعدة البيانات.
+                  لسه مفيش رسائل محفوظة في Firebase.
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -461,7 +508,9 @@ export function AdminDrawer({
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#cbb2ba]">
-                          {msg.mood && <span className="font-semibold text-[#f0c969]">{msg.mood}</span>}
+                          {msg.mood && (
+                            <span className="font-semibold text-[#f0c969]">{msg.mood}</span>
+                          )}
                           {msg.mood && <span aria-hidden="true">·</span>}
                           <span dir="ltr" className="tabular-nums">
                             {new Date(msg.createdAt).toLocaleDateString('en-GB')}
@@ -490,7 +539,9 @@ export function AdminDrawer({
           {tab === 'photos' && (
             <div className="space-y-6">
               <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-                <p className="text-xs font-semibold text-[#f0c969]">إضافة صورة جديدة للذكريات</p>
+                <p className="text-xs font-semibold text-[#f0c969]">
+                  إضافة صورة جديدة للذكريات (تُحفظ سحابياً في Firebase)
+                </p>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <input
                     type="text"
@@ -686,52 +737,9 @@ export function AdminDrawer({
                 className="gold-button inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-full px-6 py-2.5 text-sm font-bold disabled:opacity-60"
               >
                 <Check className="h-4 w-4" />
-                <span>{busy ? 'جاري الحفظ...' : 'حفظ التعديلات'}</span>
+                <span>{busy ? 'جاري الحفظ...' : 'حفظ التعديلات في Firebase'}</span>
               </button>
             </form>
-          )}
-
-          {tab === 'security' && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-2 text-sm text-[#f0c969]">
-                <KeyRound className="h-4 w-4" />
-                <span>الدخول محمي بكلمة مرور فقط بدون أي بريد إلكتروني</span>
-              </div>
-
-              {envManaged ? (
-                <p className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-xs leading-relaxed text-[#cbb2ba]">
-                  كلمة المرور مضبوطة حالياً عبر متغير البيئة APP_PASSWORD على السيرفر. لتغييرها، عدلي القيمة من إعدادات الأسرار (Secrets).
-                </p>
-              ) : (
-                <form onSubmit={handleChangePassword} className="space-y-4">
-                  <div>
-                    <label className="mb-1 block text-xs text-[#cbb2ba]">كلمة المرور الحالية</label>
-                    <input
-                      type="password"
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      className="w-full rounded-xl border border-white/10 bg-[#0c0307]/85 px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#f0c969]/55"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-[#cbb2ba]">كلمة المرور الجديدة</label>
-                    <input
-                      type="password"
-                      value={newPassword}
-                      onChange={(e) => setNewPassword(e.target.value)}
-                      className="w-full rounded-xl border border-white/10 bg-[#0c0307]/85 px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#f0c969]/55"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="gold-button min-h-[44px] w-full cursor-pointer rounded-full px-6 py-2.5 text-sm font-bold disabled:opacity-60"
-                  >
-                    {busy ? 'جاري التغيير...' : 'تغيير كلمة المرور'}
-                  </button>
-                </form>
-              )}
-            </div>
           )}
         </div>
       </div>
