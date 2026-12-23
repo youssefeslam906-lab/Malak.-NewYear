@@ -1,0 +1,6 @@
+{
+  "name": "Malak Love Story 2027",
+  "description": "مفاجأة رأس السنة 2027 لملك — عد تنازلي، ألعاب نارية، جواب، ذكرياتنا، ودخول بكلمة مرور فقط مع قاعدة بيانات خاصة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
